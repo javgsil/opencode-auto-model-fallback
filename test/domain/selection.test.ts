@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { selectNextEntry, type FailingIdentity } from '../../src/domain/selection'
+import {
+	selectNextEntry,
+	chainEntryForIdentity,
+	sameChainEntry,
+	type FailingIdentity
+} from '../../src/domain/selection'
 import type { ChainEntry } from '../../src/domain/config'
 
 const M1: ChainEntry = { model: 'prov/m1' }
@@ -101,5 +106,14 @@ describe('selectNextEntry', () => {
 			selectNextEntry(chain, failing('prov', 'm1'), [M1])
 		)
 		expect(selectNextEntry([], failing('prov', 'm1'), [], all)).toBeNull()
+	})
+})
+
+describe('chain entry identity helpers', () => {
+	test('build and compare entries with the same model-and-variant semantics as selectNextEntry', () => {
+		expect(chainEntryForIdentity(failing('prov', 'm1'))).toEqual(M1)
+		expect(chainEntryForIdentity(failing('prov', 'm1', 'high'))).toEqual(M1_HIGH)
+		expect(sameChainEntry(M1, { model: 'prov/m1' })).toBe(true)
+		expect(sameChainEntry(M1, M1_HIGH)).toBe(false)
 	})
 })

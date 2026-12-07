@@ -32,3 +32,21 @@ export function createLogger(client: Client): Logger {
 		}
 	return { debug: write('debug'), info: write('info'), warn: write('warn'), error: write('error') }
 }
+
+/**
+ * V2 has no server log endpoint on the plugin context (`ctx.app` exposes only
+ * name/version/channel), so V2 runtime diagnostics go to the process console,
+ * which OpenCode already captures in its server log.
+ */
+export function createConsoleLogger(service: string = LOG_SERVICE): Logger {
+	const write =
+		(level: LogLevel) =>
+		(message: string): void => {
+			const line = `${service}: ${message}`
+			if (level === 'error') console.error(line)
+			else if (level === 'warn') console.warn(line)
+			else if (level === 'info') console.info(line)
+			else console.debug(line)
+		}
+	return { debug: write('debug'), info: write('info'), warn: write('warn'), error: write('error') }
+}

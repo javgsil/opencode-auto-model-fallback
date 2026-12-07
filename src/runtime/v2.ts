@@ -1,0 +1,453 @@
+/**
+ * OpenCode V2 adapter for the agent fallback chain.
+ *
+ * V2 replaces V1's single `(input, output)` hook objects with domain hooks and
+ * a public event stream, so this module re-wires the same domain logic
+ * (config, classifier, selection, cooldown) onto:
+ *
+ * - `session.hook("prompt")`  — captures the original request (V1 `chat.message`)
+ * - `session.hook("context")` — records the agent/model actually used (V1 `chat.params`)
+ * - `event.subscribe()`       — terminal failures and retries (V1 `event` hook)
+ * - `session.switchModel` + `session.prompt` + `session.interrupt` — the resend
+ *
+ * The settings file format and resolution order are unchanged: `loadConfig`
+ * still owns discovery. Agent validation reads the live registry
+ * (`agent.list()`) instead of the V1 `config` hook agent map.
+ *
+ * The phantom `Task cancelled` guard has no V2 equivalent: the V2 `context`
+ * hook exposes model-facing messages (`@opencode/ai` `Message`), which carry no
+ * child session id and no mutable tool `state`. See the task report.
+ */
+
+import { chainFor, parseModelRef, resolvePool, type ChainEntry, type PluginConfig } from '../domain/config'
+import { createPoolCooldowns } from '../domain/cooldown'
+import { classifyError } from '../domain/error-classifier'
+import { chainEntryForIdentity, sameChainEntry, selectNextEntry, type FailingIdentity } from '../domain/selection'
+import { unknownAgentNames } from './agents'
+import { defaultConfigLoaderDeps, loadConfig, type ConfigLoaderDeps } from './config-loader'
+import { createConsoleLogger, type Logger } from './log'
+
+type V2Registration = { dispose: () => Promise<void> | void }
+type V2Hook = (name: string, callback: (event: unknown) => Promise<void> | void) => Promise<V2Registration>
+
+type ModelRef = { providerID: string; id: string; variant?: string }
+
+/** Structural subset of the V2 plugin context the fallback engine needs. */
+export type V2Context = {
+	location: { directory: string }
+	agent: { list: () => Promise<{ data: ReadonlyArray<{ id?: string; name?: string }> }> }
+	session: {
+		hook: V2Hook
+		switchModel: (input: { sessionID: string; model: ModelRef }) => Promise<void>
+		prompt: (input: {
+			sessionID: string
+			text: string
+			files?: readonly unknown[]
+			agents?: readonly unknown[]
+			skills?: readonly unknown[]
+		}) => Promise<unknown>
+		interrupt: (input: { sessionID: string; resume?: boolean }) => Promise<unknown>
+	}
+	event: { subscribe: (options?: { signal?: AbortSignal }) => AsyncIterable<unknown> }
+}
+
+export type FallbackDeps = {
+	/** Injectable config-loader dependencies; defaults to the real filesystem. */
+	configLoader?: Omit<ConfigLoaderDeps, 'projectDirectory'>
+	/** Override the pool-cooldown clock (tests). */
+	now?: () => number
+}
+
+type Identity = { agent?: string; providerID?: string; modelID?: string; variant?: string }
+
+type CapturedPrompt = {
+	text: string
+	files?: readonly unknown[]
+	agents?: readonly unknown[]
+	skills?: readonly unknown[]
+}
+
+type SessionState = {
+	identity: Identity
+	/** The current request's resendable prompt. */
+	prompt?: CapturedPrompt
+	/** Arbitrary-term failures observed for this request. */
+	failed: ChainEntry[]
+	/** Everything consumed this request. */
+	attempted: ChainEntry[]
+	/** Failure event keys already handled this request. */
+	handled: Set<string>
+	exhaustedLogged: boolean
+	/** True while this plugin's own resend is being admitted. */
+	pendingResend: boolean
+	resendText: string
+	requestSeq: number
+	resendSeq: number
+}
+
+const EVENT_RETRY_MIN_MS = 50
+const EVENT_RETRY_MAX_MS = 1000
+
+function readString(value: unknown, key: string): string | undefined {
+	if (typeof value !== 'object' || value === null) return undefined
+	const found: unknown = (value as Record<string, unknown>)[key]
+	return typeof found === 'string' ? found : undefined
+}
+
+function describeError(error: unknown): string {
+	return error instanceof Error ? error.message : String(error)
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function errorDetails(error: unknown): { message?: string; statusCode?: number } {
+	if (typeof error !== 'object' || error === null) return {}
+	const record = error as Record<string, unknown>
+	return {
+		message: typeof record.message === 'string' ? record.message : undefined,
+		statusCode: typeof record.status === 'number' ? record.status : undefined
+	}
+}
+
+/**
+ * Build the V2 `setup` body. The default export calls it with the live context;
+ * tests can inject config-loader and clock dependencies.
+ */
+export function createFallbackSetup(ctx: V2Context, deps: FallbackDeps = {}) {
+	return async function setup(): Promise<() => Promise<void>> {
+		const logger: Logger = createConsoleLogger()
+
+		const loaderDeps: ConfigLoaderDeps =
+			deps.configLoader === undefined
+				? defaultConfigLoaderDeps(ctx.location.directory)
+				: { projectDirectory: ctx.location.directory, ...deps.configLoader }
+		const loaded = loadConfig(loaderDeps)
+		const config: PluginConfig = loaded.config
+		for (const issue of loaded.issues) {
+			const text = `${issue.path}: ${issue.message}`
+			if (issue.severity === 'error') logger.error(text)
+			else logger.warn(text)
+		}
+
+		/** Validation reads the live agent registry; failures degrade to a debug log. */
+		const validateAgents = async (): Promise<void> => {
+			try {
+				const result = await ctx.agent.list()
+				const known = new Set<string>()
+				for (const entry of Array.isArray(result?.data) ? result.data : []) {
+					const name =
+						typeof entry?.name === 'string' && entry.name.length > 0
+							? entry.name
+							: typeof entry?.id === 'string' && entry.id.length > 0
+								? entry.id
+								: undefined
+					if (name !== undefined) known.add(name)
+				}
+				if (known.size === 0) return
+				for (const name of unknownAgentNames(config.agents, known)) {
+					logger.warn(`unknown agent "${name}" in the agent-fallback configuration`)
+				}
+			} catch (error) {
+				logger.debug(`agent validation skipped: ${describeError(error)}`)
+			}
+		}
+		void validateAgents()
+
+		const sessions = new Map<string, SessionState>()
+		let disposed = false
+		const abort = new AbortController()
+		const cooldowns = createPoolCooldowns(config.cooldownSeconds, deps.now ?? Date.now)
+
+		const getState = (sessionID: string): SessionState => {
+			let state = sessions.get(sessionID)
+			if (state === undefined) {
+				state = {
+					identity: {},
+					failed: [],
+					attempted: [],
+					handled: new Set<string>(),
+					exhaustedLogged: false,
+					pendingResend: false,
+					resendText: '',
+					requestSeq: 0,
+					resendSeq: 0
+				}
+				sessions.set(sessionID, state)
+			}
+			return state
+		}
+
+		const entryAvailable = (entry: ChainEntry): boolean => {
+			const ref = parseModelRef(entry.model)
+			if (ref === null) return true
+			return !cooldowns.isCooling({ pool: resolvePool(ref.providerID, config.pools), model: entry.model })
+		}
+
+		const logExhausted = (
+			sessionID: string,
+			agent: string,
+			state: SessionState,
+			chain: readonly ChainEntry[],
+			failing: FailingIdentity
+		): void => {
+			if (state.exhaustedLogged) return
+			state.exhaustedLogged = true
+			if (selectNextEntry(chain, failing, state.attempted) !== null) {
+				logger.warn(
+					`fallback chain for agent "${agent}" in session ${sessionID}: every remaining entry is cooling down`
+				)
+			} else {
+				logger.warn(`fallback chain exhausted for agent "${agent}" in session ${sessionID}`)
+			}
+		}
+
+		/** Stop the host's own retry loop; never throws. */
+		const takeOver = async (sessionID: string): Promise<boolean> => {
+			try {
+				await ctx.session.interrupt({ sessionID, resume: false })
+				return true
+			} catch (error) {
+				logger.error(`interrupt failed for session ${sessionID}: ${describeError(error)}`)
+				return false
+			}
+		}
+
+		/** Send the captured request with `next`'s model. */
+		const resendNext = async (sessionID: string, state: SessionState, next: ChainEntry): Promise<void> => {
+			const target = parseModelRef(next.model)
+			if (target === null) return
+			const prompt = state.prompt
+			if (prompt === undefined) return
+
+			state.attempted.push(next)
+			state.pendingResend = true
+			state.resendText = prompt.text
+			state.resendSeq += 1
+			const resendSeq = state.resendSeq
+			const requestSeq = state.requestSeq
+			try {
+				await ctx.session.switchModel({
+					sessionID,
+					model: {
+						providerID: target.providerID,
+						id: target.modelID,
+						...(next.variant === undefined ? {} : { variant: next.variant })
+					}
+				})
+				await ctx.session.prompt({
+					sessionID,
+					text: prompt.text,
+					...(prompt.files === undefined ? {} : { files: prompt.files }),
+					...(prompt.agents === undefined ? {} : { agents: prompt.agents }),
+					...(prompt.skills === undefined ? {} : { skills: prompt.skills })
+				})
+				if (state.requestSeq !== requestSeq || state.resendSeq !== resendSeq) return
+				state.identity = {
+					agent: state.identity.agent,
+					providerID: target.providerID,
+					modelID: target.modelID,
+					variant: next.variant
+				}
+				const suffix = next.variant === undefined ? '' : ` (${next.variant})`
+				logger.info(`falling back for session ${sessionID}: ${next.model}${suffix}`)
+			} catch (error) {
+				if (state.requestSeq !== requestSeq || state.resendSeq !== resendSeq) return
+				state.pendingResend = false
+				logger.error(`resend failed for session ${sessionID}: ${describeError(error)}`)
+			}
+		}
+
+		const handleFailure = async (
+			sessionID: string,
+			error: unknown,
+			meta: { retry: boolean; key: string }
+		): Promise<void> => {
+			if (!config.enabled) return
+			const state = getState(sessionID)
+			if (state.pendingResend) return
+
+			const details = errorDetails(error)
+			const kind = classifyError(details).kind
+			if (kind === 'not-fallback') return
+
+			const key = `${meta.key}:${state.requestSeq}`
+			if (state.handled.has(key)) return
+			state.handled.add(key)
+
+			const { agent, providerID, modelID, variant } = state.identity
+			if (agent === undefined || providerID === undefined || modelID === undefined) return
+
+			const failing: FailingIdentity = { providerID, modelID, ...(variant === undefined ? {} : { variant }) }
+			const failingEntry = chainEntryForIdentity(failing)
+			if (state.failed.some((entry) => sameChainEntry(entry, failingEntry))) {
+				if (meta.retry) await takeOver(sessionID)
+				return
+			}
+			if (state.prompt === undefined) {
+				logger.warn(`no prompt captured for session ${sessionID}; skipping fallback`)
+				return
+			}
+
+			state.failed.push(failingEntry)
+			state.attempted.push(failingEntry)
+			cooldowns.mark(kind, { pool: resolvePool(providerID, config.pools), model: failingEntry.model })
+
+			const chain = chainFor(agent, config)
+			if (chain.length === 0) return
+
+			const next = selectNextEntry(chain, failing, state.attempted, entryAvailable)
+			if (next === null) {
+				logExhausted(sessionID, agent, state, chain, failing)
+				if (meta.retry) await takeOver(sessionID)
+				return
+			}
+
+			if (meta.retry) {
+				const requestSeq = state.requestSeq
+				if (!(await takeOver(sessionID))) {
+					dropFailure(state, failingEntry)
+					return
+				}
+				if (state.requestSeq !== requestSeq) {
+					dropFailure(state, failingEntry)
+					return
+				}
+			}
+			await resendNext(sessionID, state, next)
+		}
+
+		const dropFailure = (state: SessionState, entry: ChainEntry): void => {
+			const drop = (entries: ChainEntry[]): void => {
+				const at = entries.lastIndexOf(entry)
+				if (at !== -1) entries.splice(at, 1)
+			}
+			drop(state.failed)
+			drop(state.attempted)
+		}
+
+		const onPrompt = (event: unknown): void => {
+			const sessionID = readString(event, 'sessionID')
+			if (sessionID === undefined || sessionID.length === 0) return
+			const state = getState(sessionID)
+			const prompt = typeof event === 'object' && event !== null ? (event as Record<string, unknown>).prompt : undefined
+			const text = readString(prompt, 'text') ?? ''
+			// This plugin's own resend is admitted through the same hook; it must not
+			// restart the chain. Message ids are not controllable, so match the resend
+			// text while the resend is still pending admission.
+			if (state.pendingResend && text === state.resendText) return
+			state.prompt = {
+				text,
+				...(typeof prompt === 'object' && prompt !== null
+					? {
+							files: (prompt as Record<string, unknown>).files as readonly unknown[] | undefined,
+							agents: (prompt as Record<string, unknown>).agents as readonly unknown[] | undefined,
+							skills: (prompt as Record<string, unknown>).skills as readonly unknown[] | undefined
+						}
+					: {})
+			}
+			state.identity = {}
+			state.failed = []
+			state.attempted = []
+			state.handled.clear()
+			state.exhaustedLogged = false
+			state.pendingResend = false
+			state.resendText = ''
+			state.requestSeq += 1
+		}
+
+		const onContext = (event: unknown): void => {
+			const sessionID = readString(event, 'sessionID')
+			if (sessionID === undefined || sessionID.length === 0) return
+			const state = getState(sessionID)
+			const agent = readString(event, 'agent')
+			if (agent !== undefined) state.identity.agent = agent
+			const model = typeof event === 'object' && event !== null ? (event as Record<string, unknown>).model : undefined
+			const providerID = readString(model, 'providerID')
+			const modelID = readString(model, 'id')
+			if (providerID !== undefined) state.identity.providerID = providerID
+			if (modelID !== undefined) state.identity.modelID = modelID
+			state.identity.variant = readString(model, 'variant')
+			state.pendingResend = false
+		}
+
+		const handleEvent = async (event: unknown): Promise<void> => {
+			const type = readString(event, 'type')
+			if (type === undefined) return
+			const data = typeof event === 'object' && event !== null ? (event as Record<string, unknown>).data : undefined
+			const sessionID = readString(data, 'sessionID')
+
+			if (type === 'session.model.selected') {
+				if (sessionID === undefined) return
+				const state = getState(sessionID)
+				const model = typeof data === 'object' && data !== null ? (data as Record<string, unknown>).model : undefined
+				const providerID = readString(model, 'providerID')
+				const modelID = readString(model, 'id')
+				if (providerID !== undefined) state.identity.providerID = providerID
+				if (modelID !== undefined) state.identity.modelID = modelID
+				state.identity.variant = readString(model, 'variant')
+				return
+			}
+			if (type === 'session.agent.selected') {
+				if (sessionID === undefined) return
+				const agent = readString(data, 'agent')
+				if (agent !== undefined) getState(sessionID).identity.agent = agent
+				return
+			}
+			if (type === 'session.deleted') {
+				if (sessionID !== undefined) sessions.delete(sessionID)
+				return
+			}
+			if (type === 'session.retry.scheduled') {
+				if (sessionID === undefined) return
+				const error = typeof data === 'object' && data !== null ? (data as Record<string, unknown>).error : undefined
+				const messageID = readString(data, 'assistantMessageID') ?? ''
+				await handleFailure(sessionID, error, { retry: true, key: `retry:${messageID}` })
+				return
+			}
+			if (type === 'session.execution.failed') {
+				if (sessionID === undefined) return
+				const error = typeof data === 'object' && data !== null ? (data as Record<string, unknown>).error : undefined
+				const messageID = readString(data, 'assistantMessageID') ?? ''
+				const errorType = readString(error, 'type') ?? ''
+				await handleFailure(sessionID, error, { retry: false, key: `failed:${messageID}:${errorType}` })
+			}
+		}
+
+		const consumeEvents = async (): Promise<void> => {
+			let retryMs = EVENT_RETRY_MIN_MS
+			while (!disposed) {
+				try {
+					for await (const event of ctx.event.subscribe({ signal: abort.signal })) {
+						if (disposed) return
+						retryMs = EVENT_RETRY_MIN_MS
+						try {
+							await handleEvent(event)
+						} catch (error) {
+							logger.error(`event handler failed: ${describeError(error)}`)
+						}
+					}
+				} catch (error) {
+					if (disposed || abort.signal.aborted) return
+					logger.debug(`event stream ended: ${describeError(error)}`)
+				}
+				if (disposed) return
+				await sleep(retryMs)
+				retryMs = Math.min(retryMs * 2, EVENT_RETRY_MAX_MS)
+			}
+		}
+
+		const registrations: V2Registration[] = []
+		registrations.push(await ctx.session.hook('prompt', onPrompt))
+		registrations.push(await ctx.session.hook('context', onContext))
+		const listening = consumeEvents()
+
+		return async () => {
+			disposed = true
+			abort.abort()
+			await Promise.all(registrations.map((registration) => registration.dispose()))
+			await listening
+		}
+	}
+}
