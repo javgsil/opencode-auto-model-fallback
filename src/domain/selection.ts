@@ -23,7 +23,15 @@ function sameIdentity(entry: ChainEntry, identity: FailingIdentity): boolean {
 	return entry.model === modelRef(identity) && entry.variant === identity.variant
 }
 
-function sameEntry(a: ChainEntry, b: ChainEntry): boolean {
+/** Chain entry for a failing identity, preserving the variant when one is present. */
+export function chainEntryForIdentity(identity: FailingIdentity): ChainEntry {
+	const entry: ChainEntry = { model: modelRef(identity) }
+	if (identity.variant !== undefined) entry.variant = identity.variant
+	return entry
+}
+
+/** Chain-entry equality: both the model ref and the variant must match. */
+export function sameChainEntry(a: ChainEntry, b: ChainEntry): boolean {
 	return a.model === b.model && a.variant === b.variant
 }
 
@@ -58,7 +66,7 @@ export function selectNextEntry(
 		const entry = chain[index]
 		if (entry === undefined) continue
 		if (sameIdentity(entry, failing)) continue
-		if (attempted.some((attempt) => sameEntry(attempt, entry))) continue
+		if (attempted.some((attempt) => sameChainEntry(attempt, entry))) continue
 		if (!isAvailable(entry)) continue
 		return entry
 	}

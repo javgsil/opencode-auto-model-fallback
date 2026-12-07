@@ -30,7 +30,7 @@ export const ERROR_PATTERN_TABLE: Readonly<Record<Exclude<ErrorClass['kind'], 'n
 	},
 	quota: {
 		statuses: [],
-		patterns: ['usage limit', 'quota exceeded', 'credit balance too low', 'insufficient_quota']
+		patterns: ['usage limit', 'quota exceeded', 'credit balance too low', 'insufficient_quota', 'insufficient balance']
 	},
 	'rate-limit': {
 		statuses: [429],
