@@ -93,12 +93,13 @@ type SessionState = {
 	resendSeq: number
 	/** Per-session serialization: unrelated sessions never wait on each other. */
 	queue: Promise<void>
-	/**
-	 * A retry takeover that reported `interrupted: false` leaves the old
+	/** A retry takeover that reported `interrupted: false` leaves the old
 	 * execution running. Its terminal event is the retry's twin, so the next
 	 * terminal failure is attributed to this identity instead of the new model.
 	 */
 	pendingRetryTwin?: FailingIdentity
+	/** Assistant message of the live step; a retry naming another one is stale. */
+	liveAssistantMessageID?: string
 }
 
 type Takeover = { ok: boolean; interrupted: boolean }
@@ -316,11 +317,15 @@ export function createFallbackSetup(ctx: V2Context, deps: FallbackDeps = {}) {
 		}
 
 		/** Send the captured request with `next`'s model. */
-		const resendNext = async (sessionID: string, state: SessionState, next: ChainEntry): Promise<void> => {
+		const resendNext = async (
+			sessionID: string,
+			state: SessionState,
+			next: ChainEntry
+		): Promise<'sent' | 'rejected' | 'invalid'> => {
 			const target = parseModelRef(next.model)
-			if (target === null) return
+			if (target === null) return 'invalid'
 			const prompt = state.prompt
-			if (prompt === undefined) return
+			if (prompt === undefined) return 'invalid'
 
 			state.attempted.push(next)
 			state.pendingResend = true
@@ -342,8 +347,8 @@ export function createFallbackSetup(ctx: V2Context, deps: FallbackDeps = {}) {
 				})
 				// Check BEFORE the send: a newer prompt, a newer resend, or unload
 				// invalidates this resend and must not reach `prompt`.
-				if (disposed || abort.signal.aborted) return
-				if (state.requestSeq !== requestSeq || state.resendSeq !== resendSeq) return
+				if (disposed || abort.signal.aborted) return 'invalid'
+				if (state.requestSeq !== requestSeq || state.resendSeq !== resendSeq) return 'invalid'
 				await ctx.session.prompt({
 					sessionID,
 					id: resendID,
@@ -352,8 +357,8 @@ export function createFallbackSetup(ctx: V2Context, deps: FallbackDeps = {}) {
 					...(prompt.agents === undefined ? {} : { agents: prompt.agents }),
 					...(prompt.skills === undefined ? {} : { skills: prompt.skills })
 				})
-				if (disposed || abort.signal.aborted) return
-				if (state.requestSeq !== requestSeq || state.resendSeq !== resendSeq) return
+				if (disposed || abort.signal.aborted) return 'invalid'
+				if (state.requestSeq !== requestSeq || state.resendSeq !== resendSeq) return 'invalid'
 				state.identity = {
 					agent: state.identity.agent,
 					providerID: target.providerID,
@@ -362,10 +367,12 @@ export function createFallbackSetup(ctx: V2Context, deps: FallbackDeps = {}) {
 				}
 				const suffix = next.variant === undefined ? '' : ` (${next.variant})`
 				logger.info(`falling back for session ${sessionID}: ${next.model}${suffix}`)
+				return 'sent'
 			} catch (error) {
-				if (state.requestSeq !== requestSeq || state.resendSeq !== resendSeq) return
+				if (state.requestSeq !== requestSeq || state.resendSeq !== resendSeq) return 'invalid'
 				state.pendingResend = false
 				logger.error(`resend failed for session ${sessionID}: ${describeError(error)}`)
+				return 'rejected'
 			}
 		}
 
@@ -381,11 +388,30 @@ export function createFallbackSetup(ctx: V2Context, deps: FallbackDeps = {}) {
 		const handleFailure = async (
 			sessionID: string,
 			error: unknown,
-			meta: { retry: boolean; eventID?: string; fallbackKey: string }
+			meta: {
+				retry: boolean
+				eventID?: string
+				fallbackKey: string
+				generation?: number
+				assistantMessageID?: string
+			}
 		): Promise<void> => {
 			if (!config.enabled || disposed) return
 			const state = getState(sessionID)
+			// The event may have been queued behind a slower request; a newer prompt
+			// owns the session now, so its work must not touch the new execution.
+			if (meta.generation !== undefined && state.requestSeq !== meta.generation) return
 			if (state.pendingResend) return
+			// A retry naming an assistant message other than the live step belongs to
+			// a previous step/request when a live step is known.
+			if (
+				meta.retry &&
+				meta.assistantMessageID !== undefined &&
+				state.liveAssistantMessageID !== undefined &&
+				meta.assistantMessageID !== state.liveAssistantMessageID
+			) {
+				return
+			}
 
 			const details = errorDetails(error)
 			const kind = classifyError(details).kind
@@ -410,10 +436,7 @@ export function createFallbackSetup(ctx: V2Context, deps: FallbackDeps = {}) {
 
 			const failing: FailingIdentity = { providerID, modelID, ...(variant === undefined ? {} : { variant }) }
 			const failingEntry = chainEntryForIdentity(failing)
-			if (state.failed.some((entry) => sameChainEntry(entry, failingEntry))) {
-				if (meta.retry) await takeOverRetry(sessionID, state, failing)
-				return
-			}
+			if (state.failed.some((entry) => sameChainEntry(entry, failingEntry))) return
 			if (state.prompt === undefined) {
 				logger.warn(`no prompt captured for session ${sessionID}; skipping fallback`)
 				return
@@ -426,20 +449,33 @@ export function createFallbackSetup(ctx: V2Context, deps: FallbackDeps = {}) {
 			const chain = chainFor(agent, config)
 			if (chain.length === 0) return
 
-			const next = selectNextEntry(chain, failing, state.attempted, entryAvailable)
+			let next = selectNextEntry(chain, failing, state.attempted, entryAvailable)
 			if (next === null) {
+				// No replacement exists, so the host's own retry is the only chance:
+				// log the exhaustion and leave that retry loop alone.
 				logExhausted(sessionID, agent, state, chain, failing)
-				if (meta.retry) await takeOverRetry(sessionID, state, failing)
 				return
 			}
 
+			// Interrupt the host retry only when a replacement is actually ready.
 			if (meta.retry) {
 				if (!(await takeOverRetry(sessionID, state, failing))) {
 					dropFailure(state, failingEntry)
 					return
 				}
 			}
-			await resendNext(sessionID, state, next)
+
+			// A rejected switch/send must not abandon the request: mark that entry
+			// failed and continue to the next eligible one (bounded by the chain).
+			while (next !== null) {
+				const requestSeq = state.requestSeq
+				const outcome = await resendNext(sessionID, state, next)
+				if (outcome !== 'rejected') return
+				if (disposed || abort.signal.aborted || state.requestSeq !== requestSeq) return
+				state.failed.push(next)
+				next = selectNextEntry(chain, failing, state.attempted, entryAvailable)
+			}
+			logExhausted(sessionID, agent, state, chain, failing)
 		}
 
 		const onPrompt = (event: unknown): void => {
@@ -482,6 +518,7 @@ export function createFallbackSetup(ctx: V2Context, deps: FallbackDeps = {}) {
 			state.exhaustedLogged = false
 			state.pendingResend = false
 			state.pendingRetryTwin = undefined
+			state.liveAssistantMessageID = undefined
 			state.resendText = ''
 			state.requestSeq += 1
 		}
@@ -551,6 +588,10 @@ export function createFallbackSetup(ctx: V2Context, deps: FallbackDeps = {}) {
 					if (providerID !== undefined) state.identity.providerID = providerID
 					if (modelID !== undefined) state.identity.modelID = modelID
 					state.identity.variant = readString(model, 'variant')
+					const assistantMessageID = readString(data, 'assistantMessageID')
+					if (assistantMessageID !== undefined) state.liveAssistantMessageID = assistantMessageID
+				} else {
+					state.liveAssistantMessageID = undefined
 				}
 				return
 			}
@@ -559,12 +600,17 @@ export function createFallbackSetup(ctx: V2Context, deps: FallbackDeps = {}) {
 				const error = typeof data === 'object' && data !== null ? (data as Record<string, unknown>).error : undefined
 				const messageID = readString(data, 'assistantMessageID') ?? ''
 				const attempt = readNumber(data, 'attempt') ?? 0
+				// Capture the live generation at receipt: if a newer prompt wins while
+				// this event waits in the queue, the work is stale and must be dropped.
+				const generation = getState(sessionID).requestSeq
 				await settle(
 					enqueue(sessionID, () =>
 						handleFailure(sessionID, error, {
 							retry: true,
 							eventID,
-							fallbackKey: `retry:${messageID}:${attempt}`
+							fallbackKey: `retry:${messageID}:${attempt}`,
+							generation,
+							assistantMessageID: readString(data, 'assistantMessageID')
 						})
 					)
 				)
@@ -575,12 +621,14 @@ export function createFallbackSetup(ctx: V2Context, deps: FallbackDeps = {}) {
 				const error = typeof data === 'object' && data !== null ? (data as Record<string, unknown>).error : undefined
 				const messageID = readString(data, 'assistantMessageID') ?? ''
 				const errorType = readString(error, 'type') ?? ''
+				const generation = getState(sessionID).requestSeq
 				await settle(
 					enqueue(sessionID, () =>
 						handleFailure(sessionID, error, {
 							retry: false,
 							eventID,
-							fallbackKey: `failed:${messageID}:${errorType}`
+							fallbackKey: `failed:${messageID}:${errorType}`,
+							generation
 						})
 					)
 				)

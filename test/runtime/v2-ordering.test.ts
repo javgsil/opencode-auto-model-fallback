@@ -190,3 +190,39 @@ test('B3: a distinct user message with identical text supersedes a pending switc
 		expect(r.calls).toEqual(['switch:a:b'])
 	} finally { release.resolve(); await r.dispose() }
 })
+
+test('R4: an exhausted retry leaves the host retry loop alone', async () => {
+	const r = await rig({ chain: ['p/a'] })
+	try {
+		await r.start('a')
+		await r.emit(retry('a', 1))
+		expect(r.calls).toEqual([])
+	} finally { await r.dispose() }
+})
+
+test('R4: a rejected fallback switch advances to the next configured entry', async () => {
+	const r = await rig({ beforeSwitch: async input => { if (input.model.id === 'b') throw Error('switch refused') } })
+	try {
+		await r.start('a')
+		await r.emit(failed('a', 1))
+		expect(r.calls).toEqual(['switch:a:b', 'switch:a:x', 'send:a:request a'])
+	} finally { await r.dispose() }
+})
+
+test('R4: a stale retry queued behind a pending switch does not touch the new request', async () => {
+	const began = deferred(); const release = deferred()
+	const r = await rig({ beforeSwitch: async input => { if (input.model.id === 'b') { began.resolve(); await release.promise } } })
+	try {
+		await r.start('a')
+		const pending = r.emit(failed('a', 1))
+		await began.promise
+		const stale = r.emit(retry('a', 2))
+		await stale
+		await r.prompt('a', 'new request', 'msg_new')
+		await r.context('a', 'a')
+		release.resolve()
+		await pending
+		await Bun.sleep(25)
+		expect(r.calls).toEqual(['switch:a:b'])
+	} finally { release.resolve(); await r.dispose() }
+})
