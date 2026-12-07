@@ -29,7 +29,7 @@ async function waitFor(predicate: () => boolean, ms = 1500): Promise<void> {
 
 type Calls = {
 	switchModel: Array<{ sessionID: string; model: { providerID: string; id: string; variant?: string } }>
-	prompt: Array<{ sessionID: string; text: string; files?: readonly unknown[] }>
+	prompt: Array<{ sessionID: string; id?: string; text: string; files?: readonly unknown[] }>
 	interrupt: Array<{ sessionID: string; resume?: boolean }>
 }
 
@@ -231,7 +231,8 @@ describe('V2 fallback resend', () => {
 		await target.waitFor(() => target.calls.prompt.length > 0)
 		expect(target.calls.interrupt).toEqual([{ sessionID: 's1', resume: false }])
 		expect(target.calls.switchModel).toEqual([{ sessionID: 's1', model: { providerID: 'prov', id: 'm2' } }])
-		expect(target.calls.prompt[0]).toEqual({ sessionID: 's1', text: 'please fix the bug', files: [] })
+		expect(target.calls.prompt[0]).toMatchObject({ sessionID: 's1', text: 'please fix the bug', files: [] })
+		expect(typeof target.calls.prompt[0]?.id).toBe('string')
 	})
 
 	test('a terminal execution failure falls back from a quota error', async () => {
